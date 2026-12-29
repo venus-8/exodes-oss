@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "native_sqlite",
+    linkopts = ["-lsqlite3"],
+)
+
+rattle_library(
+    name = "storage",
+    proved = False,
+    cc_deps = [":native_sqlite"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "storage_test",
+    size = "small",
+    crate = ":storage",
+    proved = False,
+    # The library calls C, so the test program is linked with it.
+    cc_deps = [],
+)

@@ -1,0 +1,19 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "kubeconfig",
+    proved = False,
+    deps = [
+        "//envelope",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "kubeconfig_test",
+    size = "small",
+    crate = ":kubeconfig",
+    proved = False,
+    # The library it depends on calls C, so the test program is linked with it.
+    cc_deps = [],
+)

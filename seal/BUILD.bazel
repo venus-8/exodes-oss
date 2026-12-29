@@ -1,0 +1,36 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "native_process",
+    srcs = ["native/process.c"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+    ],
+    linkopts = ["-lcrypto"],
+)
+
+rattle_library(
+    name = "seal",
+    proved = False,
+    # Its constants run `const fn` of other crates.
+    const_eval = True,
+    cc_deps = [":native_process"],
+    deps = [
+        "//envelope",
+        "//shamir",
+        "//storage",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "seal_test",
+    # The tests of one crate share this limit, and the dev build is slow.
+    size = "medium",
+    crate = ":seal",
+    proved = False,
+    # The library calls C, so the test program is linked with it.
+    cc_deps = [],
+)

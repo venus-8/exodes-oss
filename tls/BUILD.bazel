@@ -1,0 +1,33 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "native_tls",
+    srcs = ["native/tls.c"],
+    linkopts = [
+        "-lssl",
+        "-lcrypto",
+        "-pthread",
+    ],
+)
+
+rattle_library(
+    name = "tls",
+    proved = False,
+    # Constants of types from the standard library.
+    const_eval = True,
+    cc_deps = [":native_tls"],
+    deps = ["@rattle//library/std"],
+    test_deps = ["//tls/testing:tls_testing"],
+)
+
+rattle_test(
+    name = "tls_test",
+    size = "small",
+    crate = ":tls",
+    proved = False,
+    # Constants of types from the standard library.
+    const_eval = True,
+    # The library calls C, so the test program is linked with it.
+    cc_deps = [],
+)

@@ -1,0 +1,48 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "native_crypto",
+    srcs = [
+        "native/envelope.c",
+        "native/suite.h",
+    ],
+    copts = [
+        "-Wall",
+        "-Wextra",
+    ],
+    linkopts = ["-lcrypto"],
+)
+
+# What only the test needs: a published HPKE vector opened with the suite of envelope.c, and the
+# error queue.
+cc_library(
+    name = "native_test_support",
+    srcs = [
+        "native/test_support.c",
+        "native/suite.h",
+    ],
+    copts = [
+        "-Wall",
+        "-Wextra",
+    ],
+    linkopts = ["-lcrypto"],
+)
+
+rattle_library(
+    name = "envelope",
+    proved = False,
+    cc_deps = [":native_crypto"],
+    deps = [
+        "//envelope/format:envelope_format",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "envelope_test",
+    size = "small",
+    crate = ":envelope",
+    proved = False,
+    cc_deps = [":native_test_support"],
+)
