@@ -1,0 +1,118 @@
+//! The stored form of an encrypted value: bytes to parts and back. No cryptography here.
+//!
+//! Integers are big-endian.
+//!
+//! | Wrapped data key | Bytes | Body | Bytes |
+//! |---|---|---|---|
+//! | layout, 1 | 1 | layout, 1 | 1 |
+//! | wrap algorithm | 2 | body algorithm | 2 |
+//! | length of the encapsulated key | 2 | nonce | 12 |
+//! | encapsulated key | that length | ciphertext with its tag | the rest |
+//! | encrypted data key | the rest | | |
+//!
+//! The two are stored apart, so a change of the server key replaces the wrapped key and leaves the
+//! body as it is. The length of the encapsulated key is written down because it depends on the
+//! algorithm: a hybrid post-quantum one is over a thousand bytes long.
+
+#![targets("x86_64-linux")]
+
+use alloc::vec::Vec;
+
+pub const LAYOUT: u8 = 1;
+pub const NONCE_LEN: usize = 12;
+/// Layout and algorithm.
+const HEAD: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FormatError {
+    /// Shorter than its own lengths say.
+    Truncated,
+    /// Written by a layout this code does not know.
+    UnknownLayout,
+    /// The encapsulated key does not fit its length field.
+    TooLong,
+}
+
+#[derive(Drop)]
+pub struct Wrapped<'a> {
+    pub algorithm: u16,
+    pub encapsulated: &'a [u8],
+    pub encrypted_key: &'a [u8],
+}
+
+#[derive(Drop)]
+pub struct Body<'a> {
+    pub algorithm: u16,
+    pub nonce: &'a [u8],
+    pub ciphertext: &'a [u8],
+}
+
+pub fn parse_wrapped(bytes: &[u8]) -> Result<Wrapped<'_>, FormatError> {
+    let algorithm = head(bytes)?;
+    if bytes.len() < HEAD + 2 {
+        return Err(FormatError::Truncated);
+    }
+    let length = number(bytes[HEAD], bytes[HEAD + 1]) as usize;
+    let rest = &bytes[HEAD + 2..];
+    // Neither part of a real record is empty.
+    if length == 0 || rest.len() <= length {
+        return Err(FormatError::Truncated);
+    }
+    Ok(Wrapped { algorithm, encapsulated: &rest[..length], encrypted_key: &rest[length..] })
+}
+
+pub fn parse_body(bytes: &[u8]) -> Result<Body<'_>, FormatError> {
+    let algorithm = head(bytes)?;
+    let rest = &bytes[HEAD..];
+    if rest.len() <= NONCE_LEN {
+        return Err(FormatError::Truncated);
+    }
+    Ok(Body { algorithm, nonce: &rest[..NONCE_LEN], ciphertext: &rest[NONCE_LEN..] })
+}
+
+pub fn write_wrapped(algorithm: u16, encapsulated: &[u8], encrypted_key: &[u8]) -> Result<Vec<u8>, FormatError> {
+    if encapsulated.len() > 65535 {
+        return Err(FormatError::TooLong);
+    }
+    let mut out = start(algorithm);
+    push_number(&mut out, encapsulated.len() as u16);
+    out.extend_from_slice(encapsulated);
+    out.extend_from_slice(encrypted_key);
+    Ok(out)
+}
+
+pub fn write_body(algorithm: u16, nonce: &[u8; NONCE_LEN], ciphertext: &[u8]) -> Vec<u8> {
+    let mut out = start(algorithm);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(ciphertext);
+    out
+}
+
+fn head(bytes: &[u8]) -> Result<u16, FormatError> {
+    if bytes.len() < HEAD {
+        return Err(FormatError::Truncated);
+    }
+    if bytes[0] != LAYOUT {
+        return Err(FormatError::UnknownLayout);
+    }
+    Ok(number(bytes[1], bytes[2]))
+}
+
+fn start(algorithm: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(LAYOUT);
+    push_number(&mut out, algorithm);
+    out
+}
+
+fn number(high: u8, low: u8) -> u16 {
+    ((high as u16) << 8) | (low as u16)
+}
+
+fn push_number(out: &mut Vec<u8>, value: u16) {
+    out.push((value >> 8) as u8);
+    out.push((value & 0xff) as u8);
+}
+
+#[cfg(test)]
+mod tests;

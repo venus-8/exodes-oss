@@ -1,0 +1,1408 @@
+openapi: 3.1.0
+info:
+  title: exodes
+  version: 0.3.0
+  license:
+    name: MITNC-1.0
+    identifier: LicenseRef-MITNC-1.0
+  description: |
+    **This is the contract.** Every operation in it is implemented.
+
+    exodes issues secrets to AI models with no person in the loop: GitHub App installation tokens,
+    short Kubernetes contexts and values from a key-value (KV) store.
+
+    ## Two listeners
+    - **Consumer API** (default `[::]:8443`, every interface): for the model that needs a secret.
+      Paths `/v1/...`: GitHub tokens, Kubernetes contexts, the KV store (read only) and the
+      catalogue.
+    - **Admin API** (default `localhost:8444`, IPv4 and IPv6 loopback when available): for the
+      operator. Paths `/v1/admin/...` (the KV store, with write and delete, consumers, GitHub Apps,
+      clusters, audit log, rewrap) and `/v1/seal/...`. `EXODES_ADMIN_LISTEN` opens it wider.
+
+    The two have different ports, whatever their addresses. Both answer `/healthz`, `/readyz` and
+    `/version`. A path of one listener does not exist on the other.
+
+    A listener takes a limited number of connections at once across all addresses it binds. One
+    beyond the limit is closed before the TLS handshake, without an answer: try again later.
+
+    ## Authentication
+    `Authorization: Bearer <token>`. A consumer token works only on the consumer API and an admin
+    token only on the admin API; the other one is refused with 401 `unauthorized`.
+
+    There are **no access rules per consumer**: every consumer may request everything the server
+    holds, and changes nothing that is stored in it. The caller chooses what it requests, and every
+    request is logged.
+
+    ## Requests
+    Every operation that issues or touches a secret is a POST with a JSON body and a mandatory
+    `reason`: one sentence that says why you need it. It is stored in the audit log. KV paths and
+    reasons never appear in a URL. Unknown fields are refused with 400 `bad_request`.
+
+    ## The KV store
+    A **path** (`example/shop`) holds **keys** (`db_user`, `db_password`, `api_url`), each with one
+    string value. A write replaces the value: **no call returns a value that is not the current one.**
+
+    **The admin writes and deletes; a consumer reads.**
+
+    | Call | Body beside `reason` | Does |
+    |---|---|---|
+    | write (admin only) | `path`, `data` | adds or replaces the keys in `data`; **the other keys stay as they are** |
+    | read | `path`, optional `key` | every key, or one key |
+    | list | optional `prefix`, `after`, `limit` | paths and key names, no values |
+    | delete (admin only) | `path`, optional `key` | one key; **without `key` every key of the path**; for good |
+
+    There is no create call: the first write makes the path and the key, and a path is there as long
+    as it holds a key.
+
+    Read and list exist on both listeners with the same bodies, answers and rules, over one
+    store: `/v1/kv/...` with a consumer token, `/v1/admin/kv/...` with the admin token. Write and
+    delete exist only as `/v1/admin/kv/write` and `/v1/admin/kv/delete`.
+
+    **A delete is final and cannot be undone.** Afterwards every call answers as for a key that
+    never existed. A wrong write is corrected by writing again.
+
+    ## Audit
+    No record, no secret, and no change: when the audit record cannot be written, the operation is
+    refused with 503 `audit_unavailable` and nothing is issued or changed. The log never holds a
+    secret value.
+
+    A request of an audited operation whose caller is known leaves a record, a refused one too
+    (`reason_required`, a bad body, not found); so do `initSeal` and `submitShare`, which take no
+    token. An operation that changes something writes `ok` first and changes then. If the change
+    fails, a second record with the same `request_id` and the outcome `refused` or `error`
+    follows: **the last record of a `request_id` is the truth.** A request refused before its
+    caller is known (no such path, wrong method, sealed, 401, a broken request) leaves no record.
+    Health checks and the seal status leave none.
+
+    ## Sealed
+    After every start the server is sealed. While it is sealed (or not yet initialised) only
+    `/healthz`, `/v1/seal/status`, `/v1/seal/share` and `/v1/seal/init` answer; the last one is 409
+    `already_initialized` on a server that is initialised. Everything else, `/readyz` included,
+    answers 503 `sealed`, before the bearer token is looked at.
+
+    ## Lifetimes
+    | Secret | Lives | Can be revoked |
+    |---|---|---|
+    | GitHub installation token | one hour (set by GitHub) | yes |
+    | Kubernetes token | at least 600 seconds, as asked | no |
+    | KV value | until someone changes it at its source | no: a value that was read cannot be taken back |
+    | Consumer token | until it expires or is revoked | yes |
+
+    When an answer holds `expires_at`, that time is the truth, whatever was asked for.
+
+    Master credentials (GitHub App private keys, imported kubeconfigs, the server's private key) are
+    returned by no operation, admin included. The one exception in kind: initialisation and rewrap
+    return the key shares, once, to the operator.
+
+    ## Errors
+    Every error has one shape: `code` (stable, for programs), `message` (what to do next) and
+    `request_id` (quote it when you report a problem). Every answer, a successful one too, has the
+    same id in the header `X-Request-Id`; it finds the record in the audit log. A status or code that an operation does not
+    list may still be one of the common ones: 400, 401, 405, 408, 413, 431, 500, 503.
+    The server never answers 502: an upstream that refuses, answers unexpectedly or does not answer
+    is 503 `upstream_error`, and a 502 that a caller sees comes from a proxy in front of the server.
+
+servers:
+  - url: https://localhost:8443
+    description: Consumer API
+security:
+  - consumerToken: []
+tags:
+  - {name: health, description: Both listeners}
+  - {name: github, description: Consumer}
+  - {name: kubernetes, description: Consumer}
+  - {name: kv, description: Consumer and admin KV}
+  - {name: catalogue, description: Consumer}
+  - {name: consumers, description: Admin}
+  - {name: github-apps, description: Admin}
+  - {name: clusters, description: Admin}
+  - {name: audit, description: Admin}
+  - {name: seal, description: Admin}
+
+paths:
+  /healthz:
+    servers: &both
+      - {url: "https://localhost:8443", description: Consumer API}
+      - {url: "https://localhost:8444", description: Admin API}
+    get:
+      tags: [health]
+      operationId: healthz
+      summary: Is the process alive
+      description: |
+        Returns 200 as long as the process runs, sealed or not. No token, nothing secret, nothing expires.
+
+        Example request: `GET /healthz`
+      security: []
+      responses:
+        "200":
+          description: Alive
+          content: {application/json: {schema: {type: object, required: [status], properties: {status: {const: ok}}}, example: {status: ok}}}
+        default: {$ref: "#/components/responses/Error"}
+  /readyz:
+    servers: *both
+    get:
+      tags: [health]
+      operationId: readyz
+      summary: Can the server issue secrets
+      description: |
+        Returns 200 when the server is unsealed, 503 `sealed` otherwise. No token.
+
+        Example request: `GET /readyz`
+      security: []
+      responses:
+        "200":
+          description: Unsealed
+          content: {application/json: {schema: {type: object, required: [status], properties: {status: {const: ready}}}, example: {status: ready}}}
+        "503": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /version:
+    servers: *both
+    get:
+      tags: [health]
+      operationId: getVersion
+      summary: Which build is running
+      description: |
+        Version, commit and build time of the image, sealed or not. No token. A program built outside
+        the image says `unknown`.
+
+        Example request: `GET /version`
+      security: []
+      responses:
+        "200":
+          description: The build
+          content: {application/json: {schema: {type: object, required: [version, commit, build_time], properties: {version: {type: string}, commit: {type: string}, build_time: {type: string}}}, example: {version: 1.2.3-abc1234, commit: abc1234, build_time: "2030-01-01T12:00:00Z"}}}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/catalogue:
+    get:
+      tags: [catalogue]
+      operationId: getCatalogue
+      summary: What can be requested, without any secret value
+      description: |
+        Returns the GitHub Apps and the accounts they are installed on, the Kubernetes clusters with
+        their allowed namespace and ServiceAccount pairs, and the Kubernetes lifetime bounds. It holds
+        no secret, so it needs no `reason`, and nothing in it expires. It does not name what the KV
+        store holds: `POST /v1/kv/list` lists the paths and their keys.
+
+        Example request: `GET /v1/catalogue` with `Authorization: Bearer exo_c_EXAMPLE`
+      responses:
+        "200":
+          description: The catalogue
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Catalogue"}
+              example:
+                github_apps:
+                  - {name: example-app, app_id: 100001, owners: [example-org], owners_known: true}
+                clusters:
+                  - name: example-cluster
+                    allowed: [{namespace: example-ns, service_account: example-reader}]
+                kube_ttl_seconds: {minimum: 600, default: 600, maximum: 3600}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/github/token:
+    post:
+      tags: [github]
+      operationId: issueGithubToken
+      summary: Get a GitHub App installation token
+      description: |
+        Returns a token for the App's installation on `owner`, narrowed to `repositories` and
+        `permissions` when given; without them it has everything the installation has. Without `app`,
+        the first imported App that is installed on `owner` is used.
+
+        Lives one hour (GitHub's limit). Can be revoked with `POST /v1/github/token/revoke`. The same
+        consumer asking again for the same App, owner, repositories and permissions may get the same
+        token (`cached: true`) while it still has enough time left; read `expires_at`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/GithubTokenRequest"}
+            example:
+              owner: example-org
+              repositories: [example-repo]
+              permissions: {contents: read, pull_requests: write}
+              reason: Open a pull request that fixes the failing build.
+      responses:
+        "200":
+          description: The token
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/GithubToken"}
+              example:
+                token: ghs_EXAMPLEexampleEXAMPLEexample000000000
+                expires_at: "2030-01-01T13:00:00Z"
+                app: example-app
+                owner: example-org
+                repositories: [example-repo]
+                permissions: {contents: read, pull_requests: write, metadata: read}
+                cached: false
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {description: "`app_not_found` or `not_installed`", content: &err {application/json: {schema: {$ref: "#/components/schemas/Error"}}}}
+        "422": {description: "`permission_refused`: GitHub refused the repositories or permissions", content: *err}
+        "503": {description: "`upstream_error` (GitHub did not answer as expected), `sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/github/token/revoke:
+    post:
+      tags: [github]
+      operationId: revokeGithubToken
+      summary: Revoke a GitHub installation token
+      description: |
+        Revokes the given token at GitHub and drops it from the server's cache. Revoke a token when
+        your work is done. The revocation is final. The answer holds no secret.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token, reason]
+              properties:
+                token: {type: string, minLength: 1, maxLength: 4096}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example: {token: ghs_EXAMPLEexampleEXAMPLEexample000000000, reason: The pull request is open.}
+      responses:
+        "200":
+          description: Revoked
+          content: {application/json: {schema: {$ref: "#/components/schemas/Revoked"}, example: {revoked: true}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {description: "`token_unknown`: GitHub does not accept this token (expired or already revoked)", content: *err}
+        "503": {description: "`upstream_error`, `sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/kube/context:
+    post:
+      tags: [kubernetes]
+      operationId: issueKubeContext
+      summary: Get a kubeconfig with a short ServiceAccount token
+      description: |
+        Returns a ready kubeconfig with one context: the cluster's server and CA certificate and a
+        token of the chosen ServiceAccount. Its rights are that ServiceAccount's RBAC.
+
+        `namespace` and `service_account` go together. Without them the cluster's only allowed pair is
+        used; a cluster with more than one needs them named.
+
+        Lives at least 600 seconds; `ttl_seconds` asks for a length, and the cluster may give a
+        shorter or longer one, so read `expires_at`. **It cannot be revoked.** Ask for the shortest
+        lifetime that covers your work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cluster, reason]
+              dependentRequired: {namespace: [service_account], service_account: [namespace]}
+              properties:
+                cluster: {$ref: "#/components/schemas/Name"}
+                namespace: {$ref: "#/components/schemas/KubeName"}
+                service_account: {$ref: "#/components/schemas/KubeName"}
+                ttl_seconds: {type: integer, minimum: 600, description: "Not above EXODES_KUBE_TOKEN_MAX_SECONDS; without it EXODES_KUBE_TOKEN_DEFAULT_SECONDS."}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example: {cluster: example-cluster, namespace: example-ns, service_account: example-reader, ttl_seconds: 900, reason: Read the logs of the crashing pod.}
+      responses:
+        "200":
+          description: The kubeconfig
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [kubeconfig, expires_at, cluster, namespace, service_account]
+                properties:
+                  kubeconfig: {type: string, description: "YAML. Save it to a file only you can read and use it with kubectl --kubeconfig."}
+                  expires_at: {$ref: "#/components/schemas/Time"}
+                  cluster: {$ref: "#/components/schemas/Name"}
+                  namespace: {$ref: "#/components/schemas/KubeName"}
+                  service_account: {$ref: "#/components/schemas/KubeName"}
+              example:
+                kubeconfig: |
+                  apiVersion: v1
+                  kind: Config
+                  clusters: [{name: example-cluster, cluster: {server: "https://k8s.example.com:6443", certificate-authority-data: RVhBTVBMRQ==}}]
+                  users: [{name: example-reader, user: {token: EXAMPLE.TOKEN.VALUE}}]
+                  contexts: [{name: example-cluster, context: {cluster: example-cluster, user: example-reader, namespace: example-ns}}]
+                  current-context: example-cluster
+                expires_at: "2030-01-01T12:15:00Z"
+                cluster: example-cluster
+                namespace: example-ns
+                service_account: example-reader
+        "400": {description: "`bad_request` (also: no pair named and the cluster has several), `reason_required`, or `ttl_out_of_range`", content: *err}
+        "401": {$ref: "#/components/responses/Error"}
+        "403": {description: "`pair_not_allowed`: this namespace and ServiceAccount are not in the cluster's list", content: *err}
+        "404": {description: "`cluster_not_found`", content: *err}
+        "503": {description: "`upstream_error` (the cluster refused or did not answer), `sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/kv/read:
+    post:
+      tags: [kv]
+      operationId: readKv
+      summary: Read all keys of a path, or one key
+      description: |
+        Without `key` it returns the current value of every key of the path. With `key` it returns
+        that key alone. A deleted key is gone: it answers like one that never existed.
+
+        The values are in `data`, by key name; `keys` says when each was written. A value is the
+        real secret: it does not expire and **cannot be taken back** once you have it.
+      requestBody: {$ref: "#/components/requestBodies/KvRead"}
+      responses:
+        "200": {$ref: "#/components/responses/KvValues"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/KvKeyNotFound"}
+        "503": {$ref: "#/components/responses/KvUnavailable"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/kv/list:
+    post:
+      tags: [kv]
+      operationId: listKv
+      summary: List paths and their key names, never values
+      description: |
+        Returns the paths that start with `prefix` (all without it), in byte order, each with its
+        keys and their metadata and no value. `limit` and `after` count paths, not keys.
+        When `next_after` is not null, send it as `after` for the next page. Nothing here expires.
+      requestBody: {$ref: "#/components/requestBodies/KvList"}
+      responses:
+        "200": {$ref: "#/components/responses/KvListed"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/KvUnavailable"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/kv/write:
+    servers: &admin
+      - {url: "https://localhost:8444", description: Admin API}
+    post:
+      tags: [kv]
+      operationId: adminWriteKv
+      summary: Add or change keys of a path as an administrator
+      description: |
+        Stores the value of each key of `data` under `path`, replacing the value it had. **Keys not
+        named stay as they are:** send only what you add or change. A path and a key are made by
+        their first write. All named keys are written or none. Consumers read what is written here;
+        there is no write on the consumer API. Values do not expire.
+
+        The running example of the KV calls is the path `example/shop`: the admin writes three keys
+        and changes one, a consumer reads, the admin deletes one, then list.
+      security: [{adminToken: []}]
+      requestBody: {$ref: "#/components/requestBodies/KvWrite"}
+      responses:
+        "200": {$ref: "#/components/responses/KvWritten"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "413": {$ref: "#/components/responses/KvTooLarge"}
+        "503": {$ref: "#/components/responses/KvWriteUnavailable"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/kv/read:
+    servers: *admin
+    post:
+      tags: [kv]
+      operationId: adminReadKv
+      summary: Read all keys of a path, or one key, as an administrator
+      description: |
+        `POST /v1/kv/read` for the operator: the same body, answer and rules. The values are the real
+        secrets and cannot be taken back.
+      security: [{adminToken: []}]
+      requestBody: {$ref: "#/components/requestBodies/KvRead"}
+      responses:
+        "200": {$ref: "#/components/responses/KvValues"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/KvKeyNotFound"}
+        "503": {$ref: "#/components/responses/KvUnavailable"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/kv/list:
+    servers: *admin
+    post:
+      tags: [kv]
+      operationId: adminListKv
+      summary: List paths and their key names as an administrator
+      description: |
+        `POST /v1/kv/list` for the operator: the same body, answer and rules. No values.
+      security: [{adminToken: []}]
+      requestBody: {$ref: "#/components/requestBodies/KvList"}
+      responses:
+        "200": {$ref: "#/components/responses/KvListed"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/KvUnavailable"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/kv/delete:
+    servers: *admin
+    post:
+      tags: [kv]
+      operationId: adminDeleteKv
+      summary: Delete one key, or every key of a path, as an administrator
+      description: |
+        Removes the key; **without `key`, every key of the path**. **It is final and cannot be
+        undone:** afterwards read and list answer as for a key that never existed. `keys` of the
+        answer holds what this request deleted. To make a leaked secret
+        useless, change it at its source. There is no delete on the consumer API.
+      security: [{adminToken: []}]
+      requestBody: {$ref: "#/components/requestBodies/KvDelete"}
+      responses:
+        "200": {$ref: "#/components/responses/KvDeleted"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {$ref: "#/components/responses/KvKeyNotFound"}
+        "503": {$ref: "#/components/responses/KvUnavailable"}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/consumers:
+    servers: *admin
+    get:
+      tags: [consumers]
+      operationId: listConsumers
+      summary: List consumers
+      description: |
+        Returns every consumer, revoked and expired ones included, never a token.
+
+        Example request: `GET /v1/admin/consumers` with `Authorization: Bearer exo_a_EXAMPLE`
+      security: [{adminToken: []}]
+      responses:
+        "200":
+          description: Consumers
+          content:
+            application/json:
+              schema: {type: object, required: [consumers], properties: {consumers: {type: array, items: {$ref: "#/components/schemas/Consumer"}}}}
+              example: {consumers: [{id: con_example1, name: example-agent, created_at: "2030-01-01T12:00:00Z", expires_at: null, revoked_at: null}]}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      tags: [consumers]
+      operationId: createConsumer
+      summary: Create a consumer and its token
+      description: |
+        Returns the consumer and its token. **The token is shown this once**; the server keeps only a
+        hash. It works until `expires_at` (for good when null) or until revoked.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, reason]
+              properties:
+                name: {$ref: "#/components/schemas/Name"}
+                expires_at: {$ref: "#/components/schemas/Time", description: "In the future. Without it the token works until it is revoked."}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example: {name: example-agent, expires_at: "2030-02-01T00:00:00Z", reason: A new agent for the example project.}
+      responses:
+        "200":
+          description: Created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [consumer, token]
+                properties:
+                  consumer: {$ref: "#/components/schemas/Consumer"}
+                  token: {type: string}
+              example:
+                consumer: {id: con_example1, name: example-agent, created_at: "2030-01-01T12:00:00Z", expires_at: "2030-02-01T00:00:00Z", revoked_at: null}
+                token: exo_c_EXAMPLEexampleEXAMPLEexample
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "409": {description: "`name_taken`", content: *err}
+        "503": {description: "`sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/consumers/revoke:
+    servers: *admin
+    post:
+      tags: [consumers]
+      operationId: revokeConsumer
+      summary: Revoke a consumer token
+      description: |
+        The token is refused from the next request on. Final: create a new consumer instead of
+        restoring one. It does not revoke secrets the consumer already received.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, reason]
+              properties:
+                id: {$ref: "#/components/schemas/Id"}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example: {id: con_example1, reason: The agent's work is finished.}
+      responses:
+        "200":
+          description: Revoked
+          content: {application/json: {schema: {$ref: "#/components/schemas/Revoked"}, example: {revoked: true}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {description: "`consumer_not_found`", content: *err}
+        "503": {description: "`sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/github-apps:
+    servers: *admin
+    get:
+      tags: [github-apps]
+      operationId: listGithubApps
+      summary: List GitHub Apps
+      description: |
+        Returns the Apps in import order, which is the order used to pick an App for an owner. Never a
+        private key.
+
+        Example request: `GET /v1/admin/github-apps` with `Authorization: Bearer exo_a_EXAMPLE`
+      security: [{adminToken: []}]
+      responses:
+        "200":
+          description: Apps
+          content:
+            application/json:
+              schema: {type: object, required: [github_apps], properties: {github_apps: {type: array, items: {$ref: "#/components/schemas/GithubApp"}}}}
+              example: {github_apps: [{name: example-app, app_id: 100001, created_at: "2030-01-01T12:00:00Z"}]}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      tags: [github-apps]
+      operationId: importGithubApp
+      summary: Import a GitHub App
+      description: |
+        Stores the App id and private key, encrypted, after GitHub accepted them. Returns the App
+        without the key; no operation ever returns it. It stays until deleted.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, app_id, private_key, reason]
+              properties:
+                name: {$ref: "#/components/schemas/Name"}
+                app_id: {type: integer, minimum: 1}
+                private_key: {type: string, description: "The PEM file GitHub gave, RSA."}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example:
+              name: example-app
+              app_id: 100001
+              private_key: "-----BEGIN RSA PRIVATE KEY-----\nEXAMPLE\n-----END RSA PRIVATE KEY-----\n"
+              reason: Let agents work on the example organisation.
+      responses:
+        "200":
+          description: Imported
+          content: {application/json: {schema: {$ref: "#/components/schemas/GithubApp"}, example: {name: example-app, app_id: 100001, created_at: "2030-01-01T12:00:00Z"}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "409": {description: "`name_taken`", content: *err}
+        "422": {description: "`app_refused`: the key cannot be read or GitHub refused it", content: *err}
+        "503": {description: "`upstream_error`, `sealed`, `audit_unavailable` or `busy`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/github-apps/delete:
+    servers: *admin
+    post:
+      tags: [github-apps]
+      operationId: deleteGithubApp
+      summary: Delete a GitHub App
+      description: |
+        Removes the App and its private key from the server and drops its cached tokens. Tokens already
+        given out stay valid at GitHub until they expire or are revoked. Final: import again to restore.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NameRequest"}
+            example: {name: example-app, reason: The App was replaced.}
+      responses:
+        "200":
+          description: Deleted
+          content: {application/json: {schema: {$ref: "#/components/schemas/Deleted"}, example: {deleted: true}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {description: "`app_not_found`", content: *err}
+        "503": {description: "`sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/clusters:
+    servers: *admin
+    get:
+      tags: [clusters]
+      operationId: listClusters
+      summary: List clusters
+      description: |
+        Returns each cluster's name, API server address and allowed pairs. Never a credential.
+
+        Example request: `GET /v1/admin/clusters` with `Authorization: Bearer exo_a_EXAMPLE`
+      security: [{adminToken: []}]
+      responses:
+        "200":
+          description: Clusters
+          content:
+            application/json:
+              schema: {type: object, required: [clusters], properties: {clusters: {type: array, items: {$ref: "#/components/schemas/Cluster"}}}}
+              example: {clusters: [{name: example-cluster, server: "https://k8s.example.com:6443", allowed: [{namespace: example-ns, service_account: example-reader}], created_at: "2030-01-01T12:00:00Z"}]}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      tags: [clusters]
+      operationId: importCluster
+      summary: Import a master kubeconfig
+      description: |
+        The kubeconfig must have one context whose user is a client certificate or a token. Refused:
+        `exec`, `auth-provider`, username and password, `insecure-skip-tls-verify`, a server that is not
+        https. The server proves the import with one TokenRequest for the first allowed pair, then
+        stores the credential encrypted. No operation ever returns it. It stays until deleted.
+
+        Without `allowed`, the server first creates in the cluster, each only if absent, the namespace
+        `exodes`, the ServiceAccount `exodes-agent` in it and the ClusterRoleBinding `exodes-agent` of
+        that ServiceAccount to the ClusterRole `cluster-admin`, and allows that one pair: **every
+        consumer can then get a token with full rights on the cluster.** An object that is there
+        already is taken as it is. The credential needs the right to create all three.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, kubeconfig, reason]
+              properties:
+                name: {$ref: "#/components/schemas/Name"}
+                kubeconfig: {type: string, description: "The YAML or JSON text of the file, with certificates and keys inline (*-data), no file paths."}
+                allowed: {type: array, minItems: 1, items: {$ref: "#/components/schemas/Pair"}, description: "Pairs that exist in the cluster. Without it the server makes and allows `exodes`/`exodes-agent`, bound to cluster-admin."}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example:
+              name: example-cluster
+              kubeconfig: "apiVersion: v1\nkind: Config\n# EXAMPLE\n"
+              allowed: [{namespace: example-ns, service_account: example-reader}]
+              reason: Let agents read the example namespace.
+      responses:
+        "200":
+          description: Imported
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Cluster"}
+              example: {name: example-cluster, server: "https://k8s.example.com:6443", allowed: [{namespace: example-ns, service_account: example-reader}], created_at: "2030-01-01T12:00:00Z"}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "409": {description: "`name_taken`", content: *err}
+        "422": {description: "`kubeconfig_refused` or `pair_check_failed`; the message says which rule, or which object the cluster refused to create", content: *err}
+        "503": {description: "`upstream_error` (the API server did not answer as expected), `sealed`, `audit_unavailable` or `busy`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/clusters/delete:
+    servers: *admin
+    post:
+      tags: [clusters]
+      operationId: deleteCluster
+      summary: Delete a cluster
+      description: |
+        Removes the cluster and its master credential from the server. Kubernetes tokens already given
+        out stay valid until they expire. Final: import again to restore.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NameRequest"}
+            example: {name: example-cluster, reason: The cluster was shut down.}
+      responses:
+        "200":
+          description: Deleted
+          content: {application/json: {schema: {$ref: "#/components/schemas/Deleted"}, example: {deleted: true}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "404": {description: "`cluster_not_found`", content: *err}
+        "503": {description: "`sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/audit/search:
+    servers: *admin
+    post:
+      tags: [audit]
+      operationId: searchAudit
+      summary: Read the audit log
+      description: |
+        Returns records newest first that match every given filter; `{}` returns the newest ones. When
+        `next_cursor` is not null, send it as `cursor` with the same filters for the next page. A POST
+        so that filters such as a KV path never appear in a URL; no `reason`, because it reads no
+        secret. Records hold no secret value. Nothing here expires and no operation removes a record.
+        `github_owner` is compared without letter case. `from` and `to` are inclusive to the whole second. A search is recorded and is not in its
+        own answer.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                from: {$ref: "#/components/schemas/Time"}
+                to: {$ref: "#/components/schemas/Time"}
+                consumer_id: {$ref: "#/components/schemas/Id"}
+                operation: {$ref: "#/components/schemas/Operation"}
+                outcome: {type: string, enum: [ok, refused, error]}
+                github_owner: {type: string}
+                cluster: {$ref: "#/components/schemas/Name"}
+                kv_path: {$ref: "#/components/schemas/KvPath"}
+                token_fingerprint: {type: string}
+                request_id: {type: string}
+                limit: {type: integer, minimum: 1, maximum: 500, default: 100}
+                cursor: {type: string}
+            example: {kv_path: example/shop, from: "2030-01-01T00:00:00Z", limit: 50}
+      responses:
+        "200":
+          description: Records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [records, next_cursor]
+                properties:
+                  records: {type: array, items: {$ref: "#/components/schemas/AuditRecord"}}
+                  next_cursor: {type: [string, "null"]}
+              example:
+                records:
+                  - id: 42
+                    time: "2030-01-01T12:00:00Z"
+                    request_id: req_example1
+                    consumer_id: con_example1
+                    consumer_name: example-agent
+                    client_address: "[2001:db8::10]:51000"
+                    operation: readKv
+                    reason: Start the example shop in the integration test.
+                    outcome: ok
+                    error_code: null
+                    github_app: null
+                    github_owner: null
+                    github_repositories: null
+                    github_permissions: null
+                    cluster: null
+                    namespace: null
+                    service_account: null
+                    kv_path: example/shop
+                    kv_keys: [{key: api_url}, {key: db_password}, {key: db_user}]
+                    target_consumer_id: null
+                    expires_at: null
+                    token_fingerprint: null
+                next_cursor: null
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {description: "`sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/admin/rewrap:
+    servers: *admin
+    post:
+      tags: [seal]
+      operationId: beginRewrap
+      summary: Step 1 of rewrap, make a new key pair and its shares
+      description: |
+        Rewrap moves every stored secret to a new key pair (and to the server's current algorithm).
+        This step only makes the new pair and returns its shares, **once**; nothing stored changes and
+        the old shares stay valid. Store the new shares, then call `POST /v1/admin/rewrap/commit`. A
+        pending rewrap is forgotten on seal, on restart and when this step is called again.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReasonRequest"}
+            example: {reason: One key holder left.}
+      responses:
+        "200":
+          description: The new shares
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shares, share_count, threshold]
+                properties:
+                  shares: {type: array, items: {type: string}}
+                  share_count: {type: integer}
+                  threshold: {type: integer}
+              example: {shares: [EXAMPLE-SHARE-1, EXAMPLE-SHARE-2, EXAMPLE-SHARE-3, EXAMPLE-SHARE-4, EXAMPLE-SHARE-5], share_count: 5, threshold: 3}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {description: "`sealed` or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/admin/rewrap/commit:
+    servers: *admin
+    post:
+      tags: [seal]
+      operationId: commitRewrap
+      summary: Step 2 of rewrap, prove the new shares and switch
+      description: |
+        Send `threshold` of the new shares. If they rebuild the pending key, every data key is wrapped
+        again with it and it becomes the only key, all at once; reads keep working meanwhile. From then
+        on only the new shares unseal. If anything fails, nothing changes. Cannot be undone.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [shares, reason]
+              properties:
+                shares: {type: array, minItems: 2, maxItems: 255, items: {type: string}}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example: {shares: [EXAMPLE-SHARE-1, EXAMPLE-SHARE-2, EXAMPLE-SHARE-3], reason: One key holder left.}
+      responses:
+        "200":
+          description: Switched
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key_id, rewrapped]
+                properties:
+                  key_id: {type: string}
+                  rewrapped: {type: integer, description: Number of stored data keys wrapped again.}
+              example: {key_id: key_example2, rewrapped: 17}
+        "400": {description: "`bad_request`, `reason_required` or `share_rejected` (never says which share)", content: *err}
+        "401": {$ref: "#/components/responses/Error"}
+        "409": {description: "`no_pending_rewrap`: start again with step 1", content: *err}
+        "503": {description: "`sealed`, `audit_unavailable`, or `busy`: values kept being written, nothing changed, try again", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+  /v1/seal/status:
+    servers: *admin
+    get:
+      tags: [seal]
+      operationId: getSealStatus
+      summary: Sealed or not, and how many shares are in
+      description: |
+        No token. Holds no secret; answers in every state.
+
+        Example request: `GET /v1/seal/status`
+      security: []
+      responses:
+        "200":
+          description: Status
+          content: {application/json: {schema: {$ref: "#/components/schemas/SealStatus"}, example: {initialized: true, sealed: true, share_count: 5, threshold: 3, progress: 1}}}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/seal/init:
+    servers: *admin
+    post:
+      tags: [seal]
+      operationId: initSeal
+      summary: Initialise a new server, once
+      description: |
+        Works only on a server that is not initialised, without a token. Creates the key pair, stores
+        the public key only, and returns the key shares and the first admin token. **Both are shown
+        this once** and cannot be recovered: without `threshold` shares the stored secrets are lost.
+        The admin token does not expire. The server stays sealed: submit shares next.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReasonRequest"}
+            example: {reason: First start of a new installation.}
+      responses:
+        "200":
+          description: Initialised
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shares, share_count, threshold, admin_token]
+                properties:
+                  shares: {type: array, items: {type: string}}
+                  share_count: {type: integer}
+                  threshold: {type: integer}
+                  admin_token: {type: string}
+              example:
+                shares: [EXAMPLE-SHARE-1, EXAMPLE-SHARE-2, EXAMPLE-SHARE-3, EXAMPLE-SHARE-4, EXAMPLE-SHARE-5]
+                share_count: 5
+                threshold: 3
+                admin_token: exo_a_EXAMPLEexampleEXAMPLEexample
+        "400": {$ref: "#/components/responses/Error"}
+        "409": {description: "`already_initialized`", content: *err}
+        "503": {description: "`audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/seal/share:
+    servers: *admin
+    post:
+      tags: [seal]
+      operationId: submitShare
+      summary: Submit one key share
+      description: |
+        No token. A server that cannot record a share does not stay open: a share that cannot be
+        recorded on a sealed server leaves it sealed with no share held. Returns the seal status. When the number of different shares reaches the threshold
+        the server rebuilds the key and unseals. If they do not rebuild it, all submitted shares are
+        dropped, the answer is `share_rejected` and it never says which one was wrong. The same share
+        twice counts once. A server that is already unsealed answers with its status and keeps nothing.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [share, reason]
+              properties:
+                share: {type: string, minLength: 1, maxLength: 512}
+                reason: {$ref: "#/components/schemas/Reason"}
+            example: {share: EXAMPLE-SHARE-1, reason: Unseal after a restart.}
+      responses:
+        "200":
+          description: Status after this share
+          content: {application/json: {schema: {$ref: "#/components/schemas/SealStatus"}, example: {initialized: true, sealed: true, share_count: 5, threshold: 3, progress: 1}}}
+        "400": {description: "`bad_request`, `reason_required` or `share_rejected`", content: *err}
+        "409": {description: "`not_initialized`", content: *err}
+        "503": {description: "`audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+  /v1/seal/seal:
+    servers: *admin
+    post:
+      tags: [seal]
+      operationId: seal
+      summary: Seal the server
+      description: |
+        Wipes the private key and every cached token from memory. From then on nothing is issued until
+        the threshold of shares is submitted again. Secrets already given out are not revoked. Like
+        every change it needs its audit record: a server whose audit log fails is sealed by a restart.
+      security: [{adminToken: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ReasonRequest"}
+            example: {reason: Suspected misuse of a consumer token.}
+      responses:
+        "200":
+          description: Sealed
+          content: {application/json: {schema: {$ref: "#/components/schemas/SealStatus"}, example: {initialized: true, sealed: true, share_count: 5, threshold: 3, progress: 0}}}
+        "400": {$ref: "#/components/responses/Error"}
+        "401": {$ref: "#/components/responses/Error"}
+        "503": {description: "`sealed` (already) or `audit_unavailable`", content: *err}
+        default: {$ref: "#/components/responses/Error"}
+
+components:
+  securitySchemes:
+    consumerToken: {type: http, scheme: bearer, description: "Made by POST /v1/admin/consumers."}
+    adminToken: {type: http, scheme: bearer, description: "Returned once by POST /v1/seal/init."}
+  requestBodies:
+    KvWrite:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvWriteRequest"}
+          examples:
+            writeThree:
+              summary: Write three keys
+              value:
+                path: example/shop
+                data: {db_user: shop, db_password: example-password-not-a-secret, api_url: "https://api.example.com"}
+                reason: Store the settings of the example shop.
+            changeOne:
+              summary: Change one key, the other two stay
+              value:
+                path: example/shop
+                data: {db_password: example-new-password-not-a-secret}
+                reason: The database password of the example shop was changed.
+    KvRead:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvReadRequest"}
+          examples:
+            all:
+              summary: Every key of the path
+              value: {path: example/shop, reason: Start the example shop in the integration test.}
+            one:
+              summary: One key
+              value: {path: example/shop, key: db_password, reason: Connect to the database of the example shop.}
+    KvList:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvListRequest"}
+          examples:
+            byPrefix:
+              summary: The paths under a prefix
+              value: {prefix: example/, reason: Find the settings of the example shop.}
+    KvDelete:
+      required: true
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvDeleteRequest"}
+          examples:
+            one:
+              summary: Delete one key
+              value: {path: example/shop, key: api_url, reason: The example shop no longer calls the API.}
+            path:
+              summary: Delete every key of the path
+              value: {path: example/shop, reason: The example shop was removed.}
+  responses:
+    KvWritten:
+      description: Written. `keys` holds the named keys only, in byte order.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvWriteResult"}
+          examples:
+            writeThree:
+              value:
+                path: example/shop
+                keys:
+                  - {key: api_url, created_at: "2030-01-01T12:00:00Z"}
+                  - {key: db_password, created_at: "2030-01-01T12:00:00Z"}
+                  - {key: db_user, created_at: "2030-01-01T12:00:00Z"}
+            changeOne:
+              value:
+                path: example/shop
+                keys:
+                  - {key: db_password, created_at: "2030-01-01T12:05:00Z"}
+    KvValues:
+      description: The values, and in `keys` (byte order) when each was written.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvReadResult"}
+          examples:
+            all:
+              value:
+                path: example/shop
+                data: {api_url: "https://api.example.com", db_password: example-new-password-not-a-secret, db_user: shop}
+                keys:
+                  - {key: api_url, created_at: "2030-01-01T12:00:00Z"}
+                  - {key: db_password, created_at: "2030-01-01T12:05:00Z"}
+                  - {key: db_user, created_at: "2030-01-01T12:00:00Z"}
+            one:
+              value:
+                path: example/shop
+                data: {db_password: example-new-password-not-a-secret}
+                keys:
+                  - {key: db_password, created_at: "2030-01-01T12:05:00Z"}
+    KvListed:
+      description: Paths and their keys, never a value.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvListResult"}
+          examples:
+            byPrefix:
+              value:
+                entries:
+                  - path: example/shop
+                    keys:
+                      - {key: db_password, created_at: "2030-01-01T12:00:00Z", updated_at: "2030-01-01T12:05:00Z"}
+                      - {key: db_user, created_at: "2030-01-01T12:00:00Z", updated_at: "2030-01-01T12:00:00Z"}
+                next_after: null
+    KvDeleted:
+      description: Deleted. `keys` holds what this request deleted, in byte order.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/KvDeleteResult"}
+          examples:
+            one:
+              value:
+                path: example/shop
+                keys: [{key: api_url}]
+            path:
+              summary: The path delete after api_url was deleted
+              value:
+                path: example/shop
+                keys: [{key: db_password}, {key: db_user}]
+    KvKeyNotFound:
+      description: |
+        `path_not_found`: no such path: it holds no key. `key_not_found`: the path holds keys, but not
+        this one. A deleted key is not there.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+          example: {code: key_not_found, message: "Use a key from POST /v1/kv/list.", request_id: req_example1}
+    KvTooLarge:
+      description: "`too_large`: the whole body is above EXODES_MAX_BODY_BYTES (default 65536)."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    KvWriteUnavailable:
+      description: "`sealed`, `audit_unavailable`, or `busy`: the server's encryption key kept changing (rewrap). Nothing was written; try again."
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    KvUnavailable:
+      description: "`sealed` or `audit_unavailable`"
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Error:
+      description: |
+        Refused or failed. Common cases: 400 `bad_request` or `reason_required`; 401 `unauthorized`
+        (no token, unknown, revoked, expired or of the other listener); 404 `not_found` (no such
+        path on this listener); 405 `method_not_allowed`; 408 `timeout`; 413 `too_large`;
+        431 `header_too_large`; 500 `internal`; 503 `sealed` or `audit_unavailable`.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+          example: {code: reason_required, message: "Send a non-empty \"reason\" field that says why you need this.", request_id: req_example1}
+  schemas:
+    Error:
+      type: object
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+          enum: [bad_request, reason_required, ttl_out_of_range, share_rejected, unauthorized, pair_not_allowed, not_found, app_not_found, not_installed, token_unknown, cluster_not_found, path_not_found, key_not_found, consumer_not_found, method_not_allowed, timeout, name_taken, already_initialized, not_initialized, no_pending_rewrap, too_large, permission_refused, app_refused, kubeconfig_refused, pair_check_failed, header_too_large, internal, upstream_error, sealed, audit_unavailable, busy]
+        message: {type: string, description: What to do next. Never holds a secret.}
+        request_id: {type: string}
+    Reason: {type: string, minLength: 1, maxLength: 500, pattern: "\\S", description: "Why you need this. Stored in the audit log; put no secret in it."}
+    ReasonRequest: {type: object, additionalProperties: false, required: [reason], properties: {reason: {$ref: "#/components/schemas/Reason"}}}
+    NameRequest: {type: object, additionalProperties: false, required: [name, reason], properties: {name: {$ref: "#/components/schemas/Name"}, reason: {$ref: "#/components/schemas/Reason"}}}
+    Name: {type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$"}
+    Id: {type: string, pattern: "^[A-Za-z0-9_]{1,64}$"}
+    KubeName: {type: string, pattern: "^[a-z0-9]([-.a-z0-9]{0,251}[a-z0-9])?$"}
+    KvPath: {type: string, maxLength: 256, pattern: "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$", description: "Where keys are kept, such as example/shop."}
+    KvKey: {type: string, pattern: "^[A-Za-z0-9._-]{1,128}$", description: "The name of one value under a path, such as db_password."}
+    KvData:
+      type: object
+      description: "Values by key name. A value is a UTF-8 string; encode binary data yourself (base64), the server stores the string as it is."
+      propertyNames: {$ref: "#/components/schemas/KvKey"}
+      additionalProperties: {type: string}
+    KvWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [path, data, reason]
+      properties:
+        path: {$ref: "#/components/schemas/KvPath"}
+        data: {$ref: "#/components/schemas/KvData", minProperties: 1, maxProperties: 100, description: "Only the keys to add or change; the others of the path stay. The whole body is bounded by EXODES_MAX_BODY_BYTES."}
+        reason: {$ref: "#/components/schemas/Reason"}
+    KvReadRequest:
+      type: object
+      additionalProperties: false
+      required: [path, reason]
+      properties:
+        path: {$ref: "#/components/schemas/KvPath"}
+        key: {$ref: "#/components/schemas/KvKey", description: "Without it every key of the path is read."}
+        reason: {$ref: "#/components/schemas/Reason"}
+    KvListRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        prefix: {type: string, maxLength: 256, description: "Paths that start with it; all without it."}
+        after: {$ref: "#/components/schemas/KvPath", description: "`next_after` of the page before."}
+        limit: {type: integer, minimum: 1, maximum: 1000, default: 100, description: "Paths in one page."}
+        reason: {$ref: "#/components/schemas/Reason"}
+    KvDeleteRequest:
+      type: object
+      additionalProperties: false
+      required: [path, reason]
+      properties:
+        path: {$ref: "#/components/schemas/KvPath"}
+        key: {$ref: "#/components/schemas/KvKey", description: "Without it EVERY key of the path is deleted, for good."}
+        reason: {$ref: "#/components/schemas/Reason"}
+    KvWriteResult:
+      type: object
+      required: [path, keys]
+      properties:
+        path: {$ref: "#/components/schemas/KvPath"}
+        keys:
+          type: array
+          items:
+            type: object
+            required: [key, created_at]
+            properties:
+              key: {$ref: "#/components/schemas/KvKey"}
+              created_at: {$ref: "#/components/schemas/Time", description: "When the value was written."}
+    KvReadResult:
+      type: object
+      required: [path, data, keys]
+      properties:
+        path: {$ref: "#/components/schemas/KvPath"}
+        data: {$ref: "#/components/schemas/KvData"}
+        keys:
+          type: array
+          items:
+            type: object
+            required: [key, created_at]
+            properties:
+              key: {$ref: "#/components/schemas/KvKey"}
+              created_at: {$ref: "#/components/schemas/Time", description: "When the value in `data` was written."}
+    KvListResult:
+      type: object
+      required: [entries, next_after]
+      properties:
+        entries:
+          type: array
+          items:
+            type: object
+            required: [path, keys]
+            properties:
+              path: {$ref: "#/components/schemas/KvPath"}
+              keys:
+                type: array
+                description: In byte order.
+                items:
+                  type: object
+                  required: [key, created_at, updated_at]
+                  properties:
+                    key: {$ref: "#/components/schemas/KvKey"}
+                    created_at: {$ref: "#/components/schemas/Time", description: "When the key was made."}
+                    updated_at: {$ref: "#/components/schemas/Time", description: "When its value was written."}
+        next_after: {type: [string, "null"]}
+    KvDeleteResult:
+      type: object
+      required: [path, keys]
+      properties:
+        path: {$ref: "#/components/schemas/KvPath"}
+        keys:
+          type: array
+          items:
+            type: object
+            required: [key]
+            properties:
+              key: {$ref: "#/components/schemas/KvKey"}
+    Time: {type: string, format: date-time, description: "RFC 3339, UTC."}
+    Revoked: {type: object, required: [revoked], properties: {revoked: {const: true}}}
+    Deleted: {type: object, required: [deleted], properties: {deleted: {const: true}}}
+    Permissions: {type: object, additionalProperties: {type: string, enum: [read, write, admin]}, description: "GitHub's permission names, such as contents or issues."}
+    GithubTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [owner, reason]
+      properties:
+        owner: {type: string, minLength: 1, maxLength: 39, description: The account or organisation the App is installed on.}
+        app: {$ref: "#/components/schemas/Name"}
+        repositories: {type: array, minItems: 1, maxItems: 500, items: {type: string, minLength: 1, maxLength: 100}, description: Names without the owner.}
+        permissions: {$ref: "#/components/schemas/Permissions", minProperties: 1}
+        reason: {$ref: "#/components/schemas/Reason"}
+    GithubToken:
+      type: object
+      required: [token, expires_at, app, owner, repositories, permissions, cached]
+      properties:
+        token: {type: string}
+        expires_at: {$ref: "#/components/schemas/Time"}
+        app: {$ref: "#/components/schemas/Name"}
+        owner: {type: string}
+        repositories: {type: [array, "null"], items: {type: string}, description: "null: every repository of the installation."}
+        permissions: {$ref: "#/components/schemas/Permissions"}
+        cached: {type: boolean}
+    Catalogue:
+      type: object
+      required: [github_apps, clusters, kube_ttl_seconds]
+      properties:
+        github_apps:
+          type: array
+          items:
+            type: object
+            required: [name, app_id, owners, owners_known]
+            properties:
+              name: {$ref: "#/components/schemas/Name"}
+              app_id: {type: integer}
+              owners: {type: array, items: {type: string}}
+              owners_known: {type: boolean, description: "false: GitHub could not be asked, so owners is empty and may not be."}
+        clusters:
+          type: array
+          items:
+            type: object
+            required: [name, allowed]
+            properties:
+              name: {$ref: "#/components/schemas/Name"}
+              allowed: {type: array, items: {$ref: "#/components/schemas/Pair"}}
+        kube_ttl_seconds:
+          type: object
+          required: [minimum, default, maximum]
+          properties: {minimum: {const: 600}, default: {type: integer}, maximum: {type: integer}}
+    Pair:
+      type: object
+      additionalProperties: false
+      required: [namespace, service_account]
+      properties:
+        namespace: {$ref: "#/components/schemas/KubeName"}
+        service_account: {$ref: "#/components/schemas/KubeName"}
+    Consumer:
+      type: object
+      required: [id, name, created_at, expires_at, revoked_at]
+      properties:
+        id: {$ref: "#/components/schemas/Id"}
+        name: {$ref: "#/components/schemas/Name"}
+        created_at: {$ref: "#/components/schemas/Time"}
+        expires_at: {type: [string, "null"], format: date-time}
+        revoked_at: {type: [string, "null"], format: date-time}
+    GithubApp:
+      type: object
+      required: [name, app_id, created_at]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        app_id: {type: integer}
+        created_at: {$ref: "#/components/schemas/Time"}
+    Cluster:
+      type: object
+      required: [name, server, allowed, created_at]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        server: {type: string}
+        allowed: {type: array, items: {$ref: "#/components/schemas/Pair"}}
+        created_at: {$ref: "#/components/schemas/Time"}
+    SealStatus:
+      type: object
+      required: [initialized, sealed, share_count, threshold, progress]
+      properties:
+        initialized: {type: boolean}
+        sealed: {type: boolean}
+        share_count: {type: [integer, "null"], description: "null before initialisation."}
+        threshold: {type: [integer, "null"]}
+        progress: {type: integer, description: "Different shares held, 0 when unsealed."}
+    Operation:
+      type: string
+      description: "The operationId of an audited operation. No operation is `writeKv`, `deleteKv`, `historyKv` or `adminHistoryKv`: records of older releases carry these names, so a search takes them."
+      enum: [issueGithubToken, revokeGithubToken, issueKubeContext, writeKv, readKv, listKv, historyKv, deleteKv, adminWriteKv, adminReadKv, adminListKv, adminHistoryKv, adminDeleteKv, createConsumer, listConsumers, revokeConsumer, importGithubApp, listGithubApps, deleteGithubApp, importCluster, listClusters, deleteCluster, getCatalogue, searchAudit, beginRewrap, commitRewrap, initSeal, submitShare, seal]
+    AuditRecord:
+      type: object
+      description: One column per field. A field that does not apply is null.
+      required: [id, time, request_id, consumer_id, consumer_name, client_address, operation, reason, outcome, error_code, github_app, github_owner, github_repositories, github_permissions, cluster, namespace, service_account, kv_path, kv_keys, target_consumer_id, expires_at, token_fingerprint]
+      properties:
+        id: {type: integer}
+        time: {$ref: "#/components/schemas/Time"}
+        request_id: {type: string}
+        consumer_id: {type: [string, "null"], description: "null for an admin or seal operation."}
+        consumer_name: {type: [string, "null"]}
+        client_address: {type: string}
+        operation: {$ref: "#/components/schemas/Operation"}
+        reason: {type: [string, "null"], description: "null for an operation that takes none."}
+        outcome: {type: string, enum: [ok, refused, error]}
+        error_code: {type: [string, "null"]}
+        github_app: {type: [string, "null"]}
+        github_owner: {type: [string, "null"]}
+        github_repositories: {type: [array, "null"], items: {type: string}}
+        github_permissions: {type: [object, "null"]}
+        cluster: {type: [string, "null"]}
+        namespace: {type: [string, "null"]}
+        service_account: {type: [string, "null"]}
+        kv_path: {type: [string, "null"]}
+        kv_keys:
+          type: [array, "null"]
+          description: |
+            The keys of a KV request: what was written, read or deleted, or what a refused request
+            named. Null for a list, for a request of no key and outside KV. Null too for a request
+            refused before its KV fields are read (no reason, an unknown field, a bad key name, more
+            than 100 keys), and in a record written by 0.2.6 or earlier. A version number that a record of
+            0.2.9 or older holds stays in the database and is not shown. Values are never recorded.
+          items:
+            type: object
+            required: [key]
+            properties:
+              key: {$ref: "#/components/schemas/KvKey"}
+        target_consumer_id: {type: [string, "null"]}
+        expires_at: {type: [string, "null"], format: date-time, description: "Expiry of what was issued. A Kubernetes token cannot be revoked: when its request is refused after the cluster's answer gave it (the server was sealed, the cluster removed, the token or its expiry unusable, the record not written), it lives although nobody got it, and the record of the refusal keeps its fingerprint, and its expiry when that can be read. No record names it while the audit log takes none, or when the answer of the cluster did not arrive whole."}
+        token_fingerprint: {type: [string, "null"], description: "The first 16 hex digits of the SHA-256 of an issued or revoked token."}

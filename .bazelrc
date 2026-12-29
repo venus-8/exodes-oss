@@ -1,0 +1,3 @@
+# Keep the address order of the system resolver, so that dependencies also download on a host
+# that has IPv6 only. Java otherwise takes IPv4 addresses first.
+startup --host_jvm_args=-Djava.net.preferIPv6Addresses=system

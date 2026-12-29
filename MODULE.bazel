@@ -1,0 +1,8 @@
+module(name = "exodes", version = "0.0.0")
+
+bazel_dep(name = "rattle", version = "0.0.0")
+bazel_dep(name = "rules_cc", version = "0.2.18")
+
+# The Rattle compiler is not part of this folder: link the rattle/ module of a Rattle
+# checkout to ./rattle (README.md, Build and test).
+local_path_override(module_name = "rattle", path = "rattle")

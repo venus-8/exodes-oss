@@ -1,0 +1,39 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "native_stop",
+    srcs = ["src/stop.c"],
+    linkopts = ["-pthread"],
+)
+
+rattle_binary(
+    name = "exodes",
+    proved = False,
+    # Constants of types from the standard library.
+    const_eval = True,
+    cc_deps = [":native_stop"],
+    deps = [
+        "@rattle//library/std",
+        "//envelope",
+        "//kubeconfig",
+        "//seal",
+        "//storage",
+        "//tls",
+        "//upstream",
+    ],
+    test_deps = ["//tls/testing:tls_testing"],
+)
+
+rattle_test(
+    name = "exodes_test",
+    # The tests of one crate share this limit, and the dev build is slow.
+    size = "medium",
+    crate = ":exodes",
+    proved = False,
+    # Constants of types from the standard library.
+    const_eval = True,
+    # The program calls C, so the test program is linked with it.
+    # Its tests make the keys of an App.
+    cc_deps = ["//upstream:native_test_support"],
+)

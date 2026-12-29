@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "envelope_format",
+    proved = False,
+    deps = [
+        "@rattle//library/alloc",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_test(
+    name = "envelope_format_test",
+    size = "small",
+    crate = ":envelope_format",
+    proved = False,
+)

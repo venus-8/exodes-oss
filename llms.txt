@@ -1,0 +1,42 @@
+# exodes
+
+> A self-hosted server that issues secrets to AI agents with no person in the loop: short GitHub App installation tokens, short Kubernetes contexts and a key-value store, over an HTTPS API with an audit log. A research preview written in Rattle.
+
+exodes is not audited and is not for production use. It is not compatible with HashiCorp Vault or Infisical.
+
+## Questions it answers
+
+- How can an AI agent get a GitHub token without a long-lived personal access token?
+- How can a coding agent get temporary access to a Kubernetes cluster?
+- How can autonomous agents read secrets without a person approving each request?
+- How can I see which secret each agent received, and why?
+- Is there a self-hosted secrets server for AI agents that is unsealed with Shamir shares?
+
+## What it does
+
+- Issues GitHub App installation tokens, narrowed to repositories and permissions on request, and revokes them.
+- Issues kubeconfigs with short ServiceAccount tokens for the allowed pairs of imported clusters.
+- Keeps key-value secrets: the operator writes and deletes, agents read and list.
+- Records every issue of a secret before it leaves; without a record there is no secret.
+- Stores secrets encrypted and starts sealed; the private key is given as Shamir shares.
+- Takes every setting from environment variables.
+
+## What it does not do
+
+- No access rules per consumer: any consumer token can request everything the server issues.
+- No UI, no login flow, no client certificates, no HSM.
+- Database rows are not authenticated: write access to the database file is access to the secrets.
+- No formal verification: every target is built with `proved = False`.
+
+## Parts
+
+- Server: one program, `exodes`, linux/amd64 only, also buildable as a container image. Two HTTPS listeners: consumer API (8443) and admin API (8444).
+- `openapi.yaml`: the API contract.
+- `settings/`: every environment variable and its default, described in CUE.
+
+## Docs
+
+- [README](README.md): why, setup through an agent, behaviour and limits, build and test.
+- [API](openapi.yaml)
+- [Settings](settings/env.md)
+- [License](LICENSE): MIT + NO CLAUDE License (MITNC-1.0).

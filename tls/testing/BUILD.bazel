@@ -1,0 +1,23 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# For tests only: a certificate made at test time, so that no private key is kept in the folder,
+# and a TLS client.
+cc_library(
+    name = "native_testing",
+    srcs = ["testing.c"],
+    linkopts = [
+        "-lssl",
+        "-lcrypto",
+        "-pthread",
+    ],
+)
+
+rattle_library(
+    name = "tls_testing",
+    proved = False,
+    # Constants of types from the standard library.
+    const_eval = True,
+    cc_deps = [":native_testing"],
+    deps = ["@rattle//library/std"],
+)

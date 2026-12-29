@@ -1,0 +1,63 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+cc_library(
+    name = "native_upstream",
+    srcs = [
+        "native/http.c",
+        "native/jwt.c",
+    ],
+    copts = [
+        "-Wall",
+        "-Wextra",
+    ],
+    linkopts = [
+        "-lcurl",
+        "-lssl",
+        "-lcrypto",
+        "-pthread",
+    ],
+)
+
+# What only the test needs: keys made at test time, a server that asks for a client certificate
+# and a stand-in for the directory of system certificates.
+cc_library(
+    name = "native_test_support",
+    srcs = ["native/test_support.c"],
+    visibility = ["//:__pkg__"],
+    copts = [
+        "-Wall",
+        "-Wextra",
+    ],
+    linkopts = [
+        "-lssl",
+        "-lcrypto",
+        "-pthread",
+    ],
+)
+
+rattle_library(
+    name = "upstream",
+    proved = False,
+    # Constants of types from the standard library.
+    const_eval = True,
+    cc_deps = [":native_upstream"],
+    deps = [
+        "//envelope",
+        "@rattle//library/std",
+    ],
+    test_deps = [
+        "//tls",
+        "//tls/testing:tls_testing",
+    ],
+)
+
+rattle_test(
+    name = "upstream_test",
+    size = "small",
+    crate = ":upstream",
+    proved = False,
+    # Constants of types from the standard library.
+    const_eval = True,
+    cc_deps = [":native_test_support"],
+)
